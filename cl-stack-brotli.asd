@@ -1,10 +1,10 @@
 (defsystem "cl-stack-brotli"
-  :version "1.2.1.2"
+  :version "1.2.1.3"
   :description "Brotli native overlays + thin CFFI for cl-stack Content-Encoding"
   :author "egao1980"
   :license "MIT"
   :defsystem-depends-on ("asdf-native")
-  :depends-on ("cffi" "trivial-gray-streams" "compression-protocol")
+  :depends-on ("cffi" (:version "buffer-protocol" "0.1.0") "trivial-gray-streams" "compression-protocol")
   :serial t
   :pathname "src"
   :components ((:file "package")
