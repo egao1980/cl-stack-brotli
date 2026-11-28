@@ -32,11 +32,8 @@
         (with-pointer-to-vector-data (in-ptr in)
           (unless (plusp (%encoder-compress quality lgwin mode in-len in-ptr out-size out))
             (error 'brotli-error :message "BrotliEncoderCompress failed")))
-        (let* ((n (mem-ref out-size :size))
-               (result (make-array n :element-type '(unsigned-byte 8))))
-          (dotimes (i n)
-            (setf (aref result i) (mem-aref out :uint8 i)))
-          result)))))
+        ;; One memcpy of the output, not a mem-aref per byte (#16).
+        (stack-buffer:foreign-to-vector out (mem-ref out-size :size))))))
 
 (defun decompress (octets)
   "Decompress Brotli OCTETS. Returns (unsigned-byte 8) vector.
@@ -50,8 +47,7 @@
     (unwind-protect
          (let* ((chunk (max 4096 (* 4 (max in-len 1))))
                 (out (foreign-alloc :uint8 :count chunk))
-                (result (make-array 0 :element-type '(unsigned-byte 8)
-                                       :adjustable t :fill-pointer 0)))
+                (result (stack-buffer:make-octet-builder (max 4096 (* 4 in-len)))))
            (unwind-protect
                 (with-pointer-to-vector-data (in-ptr in)
                   (with-foreign-objects ((avail-in :size)
@@ -69,12 +65,12 @@
                       (let ((res (%decoder-decompress-stream
                                   state avail-in next-in avail-out next-out total-out)))
                         (let ((produced (- chunk (mem-ref avail-out :size))))
-                          (dotimes (i produced)
-                            (vector-push-extend (mem-aref out :uint8 i) result))
+                          ;; One memcpy per chunk (#16).
+                          (stack-buffer:builder-append-foreign result out produced)
                           (ecase res
                             (:success
                              (return
-                               (coerce result '(simple-array (unsigned-byte 8) (*)))))
+                               (stack-buffer:builder-octets result)))
                             (:needs-more-output
                              ;; keep looping with same input remainder
                              )

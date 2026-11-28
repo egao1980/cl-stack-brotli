@@ -3,6 +3,7 @@
 ;;; Gray binary input streams over Brotli streaming C API.
 ;;; make-decompressing-stream: compressed source → plain bytes
 ;;; make-compressing-stream:   plain source → compressed bytes
+;;; FIN / FOUT are Lisp octet vectors pinned per Brotli call (#16).
 
 (defclass brotli-stream (trivial-gray-streams:fundamental-binary-input-stream)
   ((source :initarg :source :reader brotli-stream-source)
@@ -24,8 +25,8 @@
   ((op :initform :process :accessor %bcs-op)))
 
 (defun %alloc-stream-buffers (&optional (in-size 4096) (out-size 8192))
-  (values (foreign-alloc :uint8 :count in-size)
-          (foreign-alloc :uint8 :count out-size)
+  (values (make-array in-size :element-type '(unsigned-byte 8))
+          (make-array out-size :element-type '(unsigned-byte 8))
           in-size out-size))
 
 (defun make-decompressing-stream (source)
@@ -62,9 +63,7 @@
   (unless (%bs-closed stream)
     (setf (%bs-closed stream) t)
     (ignore-errors (funcall destroy (%bs-state stream)))
-    (setf (%bs-state stream) (null-pointer))
-    (foreign-free (%bs-fin stream))
-    (foreign-free (%bs-fout stream)))
+    (setf (%bs-state stream) (null-pointer)))
   t)
 
 (defmethod close ((stream brotli-decompressing-stream) &key abort)
@@ -75,22 +74,29 @@
   (declare (ignore abort))
   (%bs-close stream #'%encoder-destroy))
 
+(defmacro with-pinned-buffers ((stream fin-ptr fout-ptr &rest size-and-pointer-cells) &body body)
+  "Run BODY with STREAM's FIN / FOUT Lisp vectors pinned (FIN-PTR, FOUT-PTR) for one
+   Brotli call, and the avail-in, next-in, avail-out, next-out, total-out cells."
+  (destructuring-bind (avail-in next-in avail-out next-out total-out) size-and-pointer-cells
+    `(with-pointer-to-vector-data (,fin-ptr (%bs-fin ,stream))
+       (with-pointer-to-vector-data (,fout-ptr (%bs-fout ,stream))
+         (with-foreign-objects ((,avail-in :size) (,next-in :pointer) (,avail-out :size)
+                                (,next-out :pointer) (,total-out :size))
+           ,@body)))))
+
 (defun %bs-serve-byte (stream)
   (when (< (%bs-fout-pos stream) (%bs-fout-avail stream))
-    (let ((b (mem-aref (%bs-fout stream) :uint8 (%bs-fout-pos stream))))
+    (let ((b (aref (the (simple-array (unsigned-byte 8) (*)) (%bs-fout stream)) (%bs-fout-pos stream))))
       (incf (%bs-fout-pos stream))
       b)))
 
 (defun %bs-refill-input (stream)
   (when (and (zerop (- (%bs-fin-avail stream) (%bs-fin-pos stream)))
              (not (%bs-source-eof stream)))
-    (let* ((lisp (make-array (%bs-fin-size stream) :element-type '(unsigned-byte 8)))
-           (n (read-sequence lisp (brotli-stream-source stream))))
+    (let ((n (read-sequence (%bs-fin stream) (brotli-stream-source stream))))
       (when (zerop n)
         (setf (%bs-source-eof stream) t)
         (return-from %bs-refill-input 0))
-      (dotimes (i n)
-        (setf (mem-aref (%bs-fin stream) :uint8 i) (aref lisp i)))
       (setf (%bs-fin-pos stream) 0
             (%bs-fin-avail stream) n)
       n)))
@@ -103,17 +109,13 @@
     (when (< (%bs-fout-pos stream) (%bs-fout-avail stream))
       (return t))
     (%bs-refill-input stream)
-    (with-foreign-objects ((avail-in :size)
-                           (next-in :pointer)
-                           (avail-out :size)
-                           (next-out :pointer)
-                           (total-out :size))
+    (with-pinned-buffers (stream fin-ptr fout-ptr avail-in next-in avail-out next-out total-out)
       (let* ((in-left (- (%bs-fin-avail stream) (%bs-fin-pos stream)))
-             (in-ptr (inc-pointer (%bs-fin stream) (%bs-fin-pos stream))))
+             (in-ptr (inc-pointer fin-ptr (%bs-fin-pos stream))))
         (setf (mem-ref avail-in :size) in-left
               (mem-ref next-in :pointer) (if (plusp in-left) in-ptr (null-pointer))
               (mem-ref avail-out :size) (%bs-fout-size stream)
-              (mem-ref next-out :pointer) (%bs-fout stream)
+              (mem-ref next-out :pointer) fout-ptr
               (mem-ref total-out :size) 0)
         (let ((res (%decoder-decompress-stream
                     (%bs-state stream) avail-in next-in avail-out next-out total-out)))
@@ -146,18 +148,14 @@
       (%bs-refill-input stream)
       (when (%bs-source-eof stream)
         (setf (%bcs-op stream) :finish)))
-    (with-foreign-objects ((avail-in :size)
-                           (next-in :pointer)
-                           (avail-out :size)
-                           (next-out :pointer)
-                           (total-out :size))
+    (with-pinned-buffers (stream fin-ptr fout-ptr avail-in next-in avail-out next-out total-out)
       (let* ((in-left (- (%bs-fin-avail stream) (%bs-fin-pos stream)))
-             (in-ptr (inc-pointer (%bs-fin stream) (%bs-fin-pos stream)))
+             (in-ptr (inc-pointer fin-ptr (%bs-fin-pos stream)))
              (op (%bcs-op stream)))
         (setf (mem-ref avail-in :size) in-left
               (mem-ref next-in :pointer) (if (plusp in-left) in-ptr (null-pointer))
               (mem-ref avail-out :size) (%bs-fout-size stream)
-              (mem-ref next-out :pointer) (%bs-fout stream)
+              (mem-ref next-out :pointer) fout-ptr
               (mem-ref total-out :size) 0)
         (unless (plusp (%encoder-compress-stream
                         (%bs-state stream) op avail-in next-in avail-out next-out total-out))
@@ -186,14 +184,18 @@
              (or (%bs-serve-byte stream) :eof))))
 
 (defun %bs-read-sequence (stream seq start end pump)
+  "Fill SEQ[START, END) from FOUT, one REPLACE per block (#16)."
   (let ((i start))
     (loop while (< i end)
-          do (let ((b (or (%bs-serve-byte stream)
-                          (progn (funcall pump stream)
-                                 (%bs-serve-byte stream)))))
-               (unless b (return i))
-               (setf (aref seq i) b)
-               (incf i)))
+          do (when (>= (%bs-fout-pos stream) (%bs-fout-avail stream))
+               (funcall pump stream)
+               (when (>= (%bs-fout-pos stream) (%bs-fout-avail stream))
+                 (return)))
+             (let* ((pos (%bs-fout-pos stream))
+                    (n (min (- end i) (- (%bs-fout-avail stream) pos))))
+               (replace seq (%bs-fout stream) :start1 i :end1 (+ i n) :start2 pos)
+               (incf i n)
+               (incf (%bs-fout-pos stream) n)))
     i))
 
 (defmethod trivial-gray-streams:stream-read-sequence
