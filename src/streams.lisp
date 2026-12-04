@@ -93,7 +93,10 @@
 (defun %bs-refill-input (stream)
   (when (and (zerop (- (%bs-fin-avail stream) (%bs-fin-pos stream)))
              (not (%bs-source-eof stream)))
-    (let ((n (read-sequence (%bs-fin stream) (brotli-stream-source stream))))
+    ;; What the source has ready, not a full buffer: a flushed block must
+    ;; decode before the sender sends the next (http-protocol#47).
+    (let ((n (compression-protocol:stream-read-available
+              (brotli-stream-source stream) (%bs-fin stream))))
       (when (zerop n)
         (setf (%bs-source-eof stream) t)
         (return-from %bs-refill-input 0))
@@ -101,13 +104,23 @@
             (%bs-fin-avail stream) n)
       n)))
 
-(defun %bds-pump (stream)
-  "Produce more decompressed output into fout. Returns T if progress/EOF settled."
+(defun %bs-input-ready-p (stream)
+  "True when input is buffered or the source has some without waiting."
+  (or (< (%bs-fin-pos stream) (%bs-fin-avail stream))
+      (and (not (%bs-source-eof stream))
+           (compression-protocol:octets-ready-p (brotli-stream-source stream)))))
+
+(defun %bds-pump (stream &optional (wait t))
+  "Produce more decompressed output into fout. Returns T if progress/EOF settled.
+   With WAIT false, decode only input that is there without waiting and
+   return NIL when it runs out before any output."
   (when (%bs-finished stream)
     (return-from %bds-pump t))
   (loop
     (when (< (%bs-fout-pos stream) (%bs-fout-avail stream))
       (return t))
+    (unless (or wait (%bs-input-ready-p stream))
+      (return nil))
     (%bs-refill-input stream)
     (with-pinned-buffers (stream fin-ptr fout-ptr avail-in next-in avail-out next-out total-out)
       (let* ((in-left (- (%bs-fin-avail stream) (%bs-fin-pos stream)))
@@ -205,3 +218,35 @@
 (defmethod trivial-gray-streams:stream-read-sequence
     ((stream brotli-compressing-stream) seq start end &key)
   (%bs-read-sequence stream seq start end #'%bcs-pump))
+
+;;; Streaming: LISTEN and STREAM-READ-AVAILABLE return what the input that is
+;;; already there decodes to, so each flushed block reaches the reader before
+;;; the sender sends the next (http-protocol#47).
+
+(defun %bs-output-ready-p (stream)
+  (< (%bs-fout-pos stream) (%bs-fout-avail stream)))
+
+(defmethod trivial-gray-streams:stream-listen ((stream brotli-decompressing-stream))
+  (and (not (%bs-closed stream))
+       (or (%bs-output-ready-p stream)
+           (and (%bds-pump stream nil)
+                (%bs-output-ready-p stream)))))
+
+(defmethod compression-protocol:stream-read-available
+    ((stream brotli-decompressing-stream) buffer)
+  (let ((end (length buffer))
+        (i 0))
+    (when (plusp end)
+      ;; Wait for the first block only.
+      (unless (%bs-output-ready-p stream)
+        (%bds-pump stream))
+      (loop while (< i end)
+            do (unless (%bs-output-ready-p stream)
+                 (unless (and (%bds-pump stream nil) (%bs-output-ready-p stream))
+                   (return)))
+               (let* ((pos (%bs-fout-pos stream))
+                      (n (min (- end i) (- (%bs-fout-avail stream) pos))))
+                 (replace buffer (%bs-fout stream) :start1 i :end1 (+ i n) :start2 pos)
+                 (incf i n)
+                 (incf (%bs-fout-pos stream) n))))
+    i))
