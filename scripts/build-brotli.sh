@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build shared libbrotli{common,dec,enc} into lib/<os>-<arch>/.
 # Usage: ./scripts/build-brotli.sh
-# Env: BROTLI_VERSION (default 1.2.1), DEST_DIR (optional override)
+# Env: BROTLI_VERSION (default 1.2.1), DEST_DIR (optional override),
+#      TARGET_ARCH (amd64|arm64, default: host; macOS cross-builds either way)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,6 +21,13 @@ case "$uname_m" in
   aarch64|arm64) arch=arm64 ;;
   *) echo "unsupported arch: $uname_m" >&2; exit 1 ;;
 esac
+cmake_arch=()
+if [[ -n "${TARGET_ARCH:-}" && "$TARGET_ARCH" != "$arch" ]]; then
+  [[ "$TARGET_ARCH" == amd64 || "$TARGET_ARCH" == arm64 ]] || { echo "TARGET_ARCH must be amd64 or arm64" >&2; exit 1; }
+  [[ "$os" == darwin ]] || { echo "TARGET_ARCH=$TARGET_ARCH: cross build only on macOS" >&2; exit 1; }
+  arch="$TARGET_ARCH"
+  case "$arch" in amd64) cmake_arch=(-DCMAKE_OSX_ARCHITECTURES=x86_64) ;; arm64) cmake_arch=(-DCMAKE_OSX_ARCHITECTURES=arm64) ;; esac
+fi
 
 OUT="${DEST_DIR:-$ROOT/lib/${os}-${arch}}"
 BUILD="$ROOT/build/brotli-${BROTLI_VERSION}-${os}-${arch}"
@@ -40,7 +48,8 @@ echo "==> cmake/build brotli ${BROTLI_VERSION} -> $OUT"
 cmake -S "$BUILD" -B "$BUILD/build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$BUILD/prefix" \
-  -DBUILD_SHARED_LIBS=ON
+  -DBUILD_SHARED_LIBS=ON \
+  ${cmake_arch[@]+"${cmake_arch[@]}"}
 cmake --build "$BUILD/build" -j"$JOBS"
 cmake --install "$BUILD/build"
 
@@ -97,6 +106,15 @@ elif [[ "$os" == "darwin" ]] && command -v install_name_tool >/dev/null; then
       [[ "$old" == *"libbrotlicommon"* ]] || continue
       install_name_tool -change "$old" "@loader_path/$(basename "$common_real")" "$real" 2>/dev/null || true
     done
+  done
+fi
+
+if [[ "$os" == darwin ]]; then
+  # Wrong-arch dylibs load as "missing" (#20): check every one.
+  want=x86_64; [[ "$arch" == arm64 ]] && want=arm64
+  for f in "$OUT"/libbrotli*.dylib; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    lipo -archs "$f" | grep -qw "$want" || { echo "$f: not $want ($(lipo -archs "$f"))" >&2; exit 1; }
   done
 fi
 

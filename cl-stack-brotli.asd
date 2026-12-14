@@ -1,5 +1,5 @@
 (defsystem "cl-stack-brotli"
-  :version "1.2.1.4"
+  :version "1.2.1.5"
   :description "Brotli native overlays + thin CFFI for cl-stack Content-Encoding"
   :author "Nikolai Matiushev"
   :license "MIT"
