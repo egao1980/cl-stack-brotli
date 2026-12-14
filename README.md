@@ -20,6 +20,7 @@ methods for `:br`. HTTP `Content-Encoding: br` is
 | linux | amd64 | `ubuntu-latest` |
 | linux | arm64 | `ubuntu-24.04-arm` |
 | darwin | arm64 | `macos-latest` |
+| darwin | amd64 | `macos-latest`, cross build (`TARGET_ARCH=amd64`): Intel Macs, Rosetta Lisps (1.2.1.5) |
 | windows | amd64 | `windows-latest` |
 
 ## Consumer
@@ -39,4 +40,7 @@ Smoke (linux/amd64): `scripts/smoke-clean-container.sh` (no `LD_LIBRARY_PATH`).
 ```bash
 ./scripts/build-brotli.sh          # BROTLI_VERSION=1.2.1 by default
 # → lib/<os>-<arch>/libbrotli*
+TARGET_ARCH=amd64 ./scripts/build-brotli.sh   # macOS: x86_64 build on an arm64 Mac
 ```
+
+Publish dry run of a branch: `gh workflow run publish-oci.yml --ref <branch> -f build_only=true`.
